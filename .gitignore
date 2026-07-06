@@ -1,0 +1,4 @@
+emailer_profile/
+credentials/
+__pycache__/
+core/__pycache__/
