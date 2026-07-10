@@ -200,15 +200,15 @@ def run(dry_run=False):
             if result.success:
                 # Compute new state
                 new_stage, next_send = compute_post_send_state(seq)
-                last_sent = format_date(today())
 
                 # Update sheet
                 update_row_after_send(
                     service,
                     lead["row_index"],
+                    seq,
                     new_stage,
-                    last_sent,
-                    next_send if next_send else "—"
+                    next_send if next_send else "—",
+                    template["subject"]
                 )
 
                 # If E5 was just sent, mark DONE

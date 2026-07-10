@@ -10,6 +10,9 @@ import config
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
+# Total columns in the Leads tab (used for row padding)
+LEADS_ROW_WIDTH = 22  # A through V
+
 
 # ── Connection ────────────────────────────────────────────────
 
@@ -33,30 +36,40 @@ def get_sheet_values(service, tab_name):
 def update_cell(service, tab_name, row_index, col_index, value):
     """
     Update a single cell.
-    row_index and col_index are 0-based (matching Python list indexing).
-    Converts internally to A1 notation.
+    row_index and col_index are 0-based.
     """
     col_letter = chr(ord("A") + col_index)
-    row_number = row_index + 1  # Sheets rows are 1-based
+    row_number = row_index + 1
     cell_range = f"{tab_name}!{col_letter}{row_number}"
-    body = {"values": [[value]]}
     service.spreadsheets().values().update(
         spreadsheetId=config.SHEET_ID,
         range=cell_range,
         valueInputOption="RAW",
-        body=body,
+        body={"values": [[value]]},
     ).execute()
 
 
-def update_row_after_send(service, row_index, next_stage, last_sent, next_send_date):
+def update_row_after_send(service, row_index, seq_sent, next_stage, next_send_date, subject):
     """
-    After a successful send, update Stage, Last Sent, and Next Send Date
-    for a lead row. next_send_date can be a string date or empty string.
+    After a successful send, update:
+    - Stage
+    - Next Send Date
+    - Subject used (on first send only)
+    - E{seq} Sent At (timestamp)
     """
-    tab = config.LEADS_TAB
+    tab  = config.LEADS_TAB
+    now  = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+
     update_cell(service, tab, row_index, config.COL_STAGE,     next_stage)
-    update_cell(service, tab, row_index, config.COL_LAST_SENT, last_sent)
-    update_cell(service, tab, row_index, config.COL_NEXT_SEND, next_send_date)
+    update_cell(service, tab, row_index, config.COL_NEXT_SEND, next_send_date if next_send_date else "—")
+
+    # Write subject used on E1 send only
+    if seq_sent == 1:
+        update_cell(service, tab, row_index, config.COL_SUBJECT_USED, subject)
+
+    # Write Sent At for this phase
+    sent_at_col = config.phase_col(seq_sent, 0)
+    update_cell(service, tab, row_index, sent_at_col, now)
 
 
 # ── Lead Parsing ──────────────────────────────────────────────
@@ -69,25 +82,38 @@ def parse_leads(rows):
     leads = []
     for i, row in enumerate(rows):
         if i == 0:
-            continue  # skip header
+            continue
 
-        # Pad short rows so indexing is always safe
-        row = row + [""] * (config.COL_NOTES + 1 - len(row))
+        # Pad row so indexing is always safe
+        row = row + [""] * (LEADS_ROW_WIDTH - len(row))
+
+        stage = row[config.COL_STAGE].strip().upper()
+
+        # Build per-phase tracking from sheet
+        phases = {}
+        for seq in range(1, 6):
+            phases[seq] = {
+                "sent_at": row[config.phase_col(seq, 0)].strip(),
+                "opened":  row[config.phase_col(seq, 1)].strip().upper(),
+                "replied": row[config.phase_col(seq, 2)].strip().upper(),
+            }
+
+        # Determine replied from any phase having replied=Y
+        any_replied = any(p["replied"] == "Y" for p in phases.values())
 
         lead = {
-            "row_index": i,          # 0-based, used for API updates
-            "name":      row[config.COL_NAME].strip(),
-            "email":     row[config.COL_EMAIL].strip(),
-            "company":   row[config.COL_COMPANY].strip(),
-            "stage":     row[config.COL_STAGE].strip().upper(),
-            "last_sent": row[config.COL_LAST_SENT].strip(),
-            "next_send": row[config.COL_NEXT_SEND].strip(),
-            "replied":   row[config.COL_REPLIED].strip().upper(),
-            "thread_id": row[config.COL_THREAD_ID].strip(),
-            "notes":     row[config.COL_NOTES].strip(),
+            "row_index":       i,
+            "name":            row[config.COL_NAME].strip(),
+            "email":           row[config.COL_EMAIL].strip(),
+            "company":         row[config.COL_COMPANY].strip(),
+            "stage":           stage,
+            "next_send":       row[config.COL_NEXT_SEND].strip(),
+            "subject_used":    row[config.COL_SUBJECT_USED].strip(),
+            "reply_sentiment": row[config.COL_REPLY_SENTIMENT].strip(),
+            "replied":         "YES" if any_replied else "NO",
+            "phases":          phases,
         }
 
-        # Skip rows with no email
         if not lead["email"]:
             continue
 
@@ -100,12 +126,11 @@ def parse_emails_tab(rows):
     """
     Convert raw Emails tab rows into a dict keyed by (email, seq).
     Skips header row.
-    Returns: { (lead_email_lower, seq_upper): {"subject": ..., "body": ...} }
     """
     email_map = {}
     for i, row in enumerate(rows):
         if i == 0:
-            continue  # skip header
+            continue
         if len(row) < 4:
             continue
 
@@ -114,7 +139,6 @@ def parse_emails_tab(rows):
         subject    = row[config.ECOL_SUBJECT].strip()
         body       = row[config.ECOL_BODY].strip()
 
-        # Normalize numeric seq: "1" stays "1", "R1" stays "R1"
         if seq.isdigit():
             seq = str(int(seq))
 
@@ -127,7 +151,6 @@ def parse_emails_tab(rows):
 def get_email_template(email_map, lead_email, seq):
     """
     Look up an email template for a lead and sequence number.
-    seq can be int (1–5) or string ("R1", "R2").
     Returns dict with 'subject' and 'body', or None if not found.
     """
     key_email = lead_email.strip().lower()
